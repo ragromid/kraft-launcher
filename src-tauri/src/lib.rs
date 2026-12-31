@@ -688,35 +688,38 @@ async fn launch_game(
         }
     }
 
-    // 2. Always query Minecraft server & auto-download missing mods when server address is set
-    if let Some(ref addr) = profile.server_address {
-        if !addr.trim().is_empty() {
-            match server_query::sync_mods_from_server(&app, &profile, addr).await {
-                Ok(outcome) => {
-                    let _ = app.emit(
-                        "game-log",
-                        GameLogEvent {
-                            profile_id: profile.id.clone(),
-                            stream: "system".into(),
-                            line: format!(
-                                "Сервер {}: скачано модов {}, уже есть {}, не найдено на Modrinth {}",
-                                addr.trim(),
-                                outcome.installed.len(),
-                                outcome.already_present.len(),
-                                outcome.not_found.len()
-                            ),
-                        },
-                    );
-                }
-                Err(err) => {
-                    let _ = app.emit(
-                        "game-log",
-                        GameLogEvent {
-                            profile_id: profile.id.clone(),
-                            stream: "system".into(),
-                            line: format!("Опрос сервера пропущен: {}", err),
-                        },
-                    );
+    // 2. Fallback: query Minecraft server & auto-download missing mods from Modrinth
+    // ONLY when companion Kraft Sync (:25580 / server_sync_url) did not already sync the profile.
+    if effective_sync_url.is_none() {
+        if let Some(ref addr) = profile.server_address {
+            if !addr.trim().is_empty() {
+                match server_query::sync_mods_from_server(&app, &profile, addr).await {
+                    Ok(outcome) => {
+                        let _ = app.emit(
+                            "game-log",
+                            GameLogEvent {
+                                profile_id: profile.id.clone(),
+                                stream: "system".into(),
+                                line: format!(
+                                    "Сервер {}: скачано модов {}, уже есть {}, не найдено на Modrinth {}",
+                                    addr.trim(),
+                                    outcome.installed.len(),
+                                    outcome.already_present.len(),
+                                    outcome.not_found.len()
+                                ),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = app.emit(
+                            "game-log",
+                            GameLogEvent {
+                                profile_id: profile.id.clone(),
+                                stream: "system".into(),
+                                line: format!("Опрос сервера пропущен: {}", err),
+                            },
+                        );
+                    }
                 }
             }
         }

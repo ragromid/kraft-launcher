@@ -34,6 +34,13 @@
     "category": "Game",
     "shortDescription": "Kraft Launcher for Minecraft",
     "longDescription": "Open-source Minecraft launcher with NeoForge, Fabric, Modrinth and automatic server mod synchronization.",
+    "windows": {
+      "allowDowngrades": true,
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer-hooks.nsh"
+      }
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

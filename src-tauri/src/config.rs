@@ -72,11 +72,33 @@ pub fn ensure_dirs(cfg: &AppConfig) -> Result<(), String> {
 
 pub fn load_config() -> Result<AppConfig, String> {
     let path = config_path();
+    let cur_ver = crate::updater::CURRENT_VERSION.to_string();
     if path.exists() {
         let raw = fs::read_to_string(&path).map_err(|e| format!("Failed to read config: {}", e))?;
-        let cfg: AppConfig =
+        let mut cfg: AppConfig =
             serde_json::from_str(&raw).map_err(|e| format!("Invalid config JSON: {}", e))?;
         ensure_dirs(&cfg)?;
+
+        // Cross-version migration (handles upgrades AND downgrades cleanly without losing skins/accounts)
+        if cfg.last_launcher_version.as_deref() != Some(cur_ver.as_str()) {
+            let _ = fs::remove_dir_all(launcher_root().join("updates"));
+            if cfg.settings.update_repo.as_deref().unwrap_or("").trim().is_empty()
+                && !crate::updater::DEFAULT_UPDATE_SOURCE.is_empty()
+            {
+                cfg.settings.update_repo = Some(crate::updater::DEFAULT_UPDATE_SOURCE.to_string());
+            }
+            for p in &mut cfg.profiles {
+                if p.server_address
+                    .as_deref()
+                    .map(|a| a.contains(DEFAULT_SERVER_ADDRESS))
+                    .unwrap_or(false)
+                {
+                    p.sync_remove_extra = true;
+                }
+            }
+            cfg.last_launcher_version = Some(cur_ver);
+            let _ = save_config(&cfg);
+        }
         return Ok(cfg);
     }
 
@@ -84,7 +106,7 @@ pub fn load_config() -> Result<AppConfig, String> {
     let default_username = "Player".to_string();
     let default_profile_id = Uuid::new_v4().to_string();
     let mc_root = default_minecraft_root();
-    let default_game_dir = instances_root().join("vanilla-26.4.1");
+    let default_game_dir = instances_root().join("neoforge-26.3");
 
     let cfg = AppConfig {
         active_account_id: Some(default_acc_id.clone()),
@@ -99,17 +121,17 @@ pub fn load_config() -> Result<AppConfig, String> {
         }],
         profiles: vec![Profile {
             id: default_profile_id,
-            name: "Vanilla 26.4.1".to_string(),
-            mc_version: "26.4.1".to_string(),
-            loader: ModLoader::Vanilla,
-            loader_version: None,
-            ram_mb: 4096,
+            name: "NeoForge 26.3".to_string(),
+            mc_version: "26.3".to_string(),
+            loader: ModLoader::Neoforge,
+            loader_version: Some("26.3.0.119".to_string()),
+            ram_mb: 6144,
             jvm_args: String::new(),
             java_path_override: None,
             server_address: Some(DEFAULT_SERVER_ADDRESS.to_string()),
             auto_connect: true,
             server_sync_url: None,
-            sync_remove_extra: false,
+            sync_remove_extra: true,
             auto_sync_from_server: true,
             game_dir: default_game_dir.to_string_lossy().to_string(),
             custom_version_id: None,
@@ -129,6 +151,7 @@ pub fn load_config() -> Result<AppConfig, String> {
             },
             auto_check_updates: true,
         },
+        last_launcher_version: Some(cur_ver),
     };
     ensure_dirs(&cfg)?;
     save_config(&cfg)?;

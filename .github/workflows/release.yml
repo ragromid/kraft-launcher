@@ -65,7 +65,7 @@ jobs:
         run: npm ci
 
       - name: Build Kraft Launcher (Windows)
-        run: npx tauri build --bundles msi
+        run: npx tauri build --bundles msi,nsis
 
       - name: Generate SHA-256 checksum
         shell: pwsh
@@ -86,3 +86,4 @@ jobs:
             src-tauri/target/release/kraft-launcher.exe
             kraft-launcher.exe.sha256
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*-setup.exe

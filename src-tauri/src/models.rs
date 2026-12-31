@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub accounts: Vec<Account>,
     pub profiles: Vec<Profile>,
     pub settings: GlobalSettings,
+    #[serde(default)]
+    pub last_launcher_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
