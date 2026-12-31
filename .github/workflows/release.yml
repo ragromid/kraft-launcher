@@ -22,9 +22,15 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - name: Compute release version
         id: ver
@@ -67,13 +73,15 @@ jobs:
       - name: Build Kraft Launcher (Windows)
         run: npx tauri build --bundles msi,nsis
 
-      - name: Generate SHA-256 checksum
+      - name: Package fast portable ZIP & SHA-256 checksum
         shell: pwsh
         run: |
           $exe = "src-tauri/target/release/kraft-launcher.exe"
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  kraft-launcher.exe" | Out-File -Encoding ascii "kraft-launcher.exe.sha256"
+          Compress-Archive -Path $exe -DestinationPath "kraft-launcher-portable.zip" -CompressionLevel Optimal -Force
           Write-Host "SHA256: $hash"
+          Write-Host "ZIP size: $((Get-Item 'kraft-launcher-portable.zip').Length) bytes"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -83,6 +91,7 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: |
+            kraft-launcher-portable.zip
             src-tauri/target/release/kraft-launcher.exe
             kraft-launcher.exe.sha256
             src-tauri/target/release/bundle/msi/*.msi

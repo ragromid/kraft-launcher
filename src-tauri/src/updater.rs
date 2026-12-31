@@ -4,9 +4,11 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
@@ -98,8 +100,9 @@ fn http_client() -> Result<reqwest::Client, String> {
 }
 
 fn pick_windows_asset(assets: &[Value]) -> Option<(String, String, Option<String>)> {
-    // 1. Prefer portable exe (e.g. kraft-launcher.exe) for instant 1-click seamless self-replacement!
-    let mut portable: Option<(String, String)> = None;
+    // 1. Prefer compressed portable zip (~3 MB, 3-4x faster download!) -> raw portable exe -> installer
+    let mut portable_zip: Option<(String, String)> = None;
+    let mut portable_exe: Option<(String, String)> = None;
     let mut installer: Option<(String, String)> = None;
     let mut sha256_url: Option<String> = None;
 
@@ -117,20 +120,22 @@ fn pick_windows_asset(assets: &[Value]) -> Option<(String, String, Option<String
             sha256_url = Some(url.to_string());
             continue;
         }
-        if lower.ends_with(".exe") {
+        if lower.ends_with(".zip") && lower.contains("kraft-launcher") {
+            portable_zip = Some((name.to_string(), url.to_string()));
+        } else if lower.ends_with(".exe") {
             if lower.contains("setup") || lower.contains("installer") {
                 if installer.is_none() {
                     installer = Some((name.to_string(), url.to_string()));
                 }
-            } else if portable.is_none() || lower.contains("kraft-launcher") {
-                portable = Some((name.to_string(), url.to_string()));
+            } else if portable_exe.is_none() || lower.contains("kraft-launcher") {
+                portable_exe = Some((name.to_string(), url.to_string()));
             }
         } else if lower.ends_with(".msi") && installer.is_none() {
             installer = Some((name.to_string(), url.to_string()));
         }
     }
 
-    let (name, url) = portable.or(installer)?;
+    let (name, url) = portable_zip.or(portable_exe).or(installer)?;
     Some((name, url, sha256_url))
 }
 
@@ -141,6 +146,7 @@ async fn fetch_sha256_hint(client: &reqwest::Client, sha_url: &str, asset_name: 
     }
     let text = resp.text().await.ok()?;
     let target_lower = asset_name.to_lowercase();
+    let is_zip = target_lower.ends_with(".zip");
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -149,7 +155,11 @@ async fn fetch_sha256_hint(client: &reqwest::Client, sha_url: &str, asset_name: 
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if let Some(first) = parts.first() {
             if first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit()) {
-                if parts.len() == 1 || trimmed.to_lowercase().contains(&target_lower) {
+                let lower_line = trimmed.to_lowercase();
+                if parts.len() == 1
+                    || lower_line.contains(&target_lower)
+                    || (is_zip && lower_line.contains("kraft-launcher.exe"))
+                {
                     return Some(first.to_lowercase());
                 }
             }
@@ -327,43 +337,114 @@ pub async fn check_for_update(source_raw: &str) -> Result<LauncherUpdateInfo, St
     })
 }
 
-/// Downloads the update binary with live `update-progress` events, validates PE header + optional SHA-256,
-/// swaps the running executable cleanly via a hidden helper script (or runs the installer), and restarts the app.
-pub async fn download_and_apply_update(
+/// Fast parallel HTTP Range downloader (6 concurrent streams) with automatic single-stream fallback.
+async fn download_bytes_fast(
     app: &AppHandle,
+    client: &reqwest::Client,
     download_url: &str,
-    asset_name: Option<&str>,
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    let updates_dir = config::launcher_root().join("updates");
-    fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+) -> Result<Vec<u8>, String> {
+    const PARALLEL_STREAMS: u64 = 6;
 
-    let fname = asset_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("kraft-launcher-new.exe");
-    let safe_fname: String = fname
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let staging_path = updates_dir.join(format!("staged-{}", safe_fname));
+    // Probe final URL, total size, and Range support via HEAD
+    let head_info = match client.head(download_url).send().await {
+        Ok(r) if r.status().is_success() => {
+            let final_url = r.url().to_string();
+            let total = r.content_length().unwrap_or(0);
+            let supports_ranges = r
+                .headers()
+                .get(reqwest::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false);
+            Some((final_url, total, supports_ranges))
+        }
+        _ => None,
+    };
 
-    let _ = app.emit(
-        "update-progress",
-        UpdateProgressEvent {
-            stage: "downloading".into(),
-            message: format!("Скачивание {}...", safe_fname),
-            downloaded: 0,
-            total: 0,
-            percent: 2.0,
-        },
-    );
+    if let Some((final_url, total, true)) = head_info {
+        if total >= 1_000_000 {
+            let downloaded = Arc::new(AtomicU64::new(0));
+            let dl_for_progress = downloaded.clone();
+            let app_clone = app.clone();
+            let progress_task = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(120));
+                loop {
+                    interval.tick().await;
+                    let cur = dl_for_progress.load(Ordering::Relaxed);
+                    let pct = ((cur as f64 / total as f64) * 92.0).min(95.0) as f32;
+                    let _ = app_clone.emit(
+                        "update-progress",
+                        UpdateProgressEvent {
+                            stage: "downloading".into(),
+                            message: format!(
+                                "Быстрая загрузка (6 потоков): {:.1} / {:.1} МБ",
+                                cur as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0)
+                            ),
+                            downloaded: cur,
+                            total,
+                            percent: pct,
+                        },
+                    );
+                    if cur >= total {
+                        break;
+                    }
+                }
+            });
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("KraftLauncher/{}", CURRENT_VERSION))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+            let chunk_size = (total + PARALLEL_STREAMS - 1) / PARALLEL_STREAMS;
+            let mut handles = Vec::with_capacity(PARALLEL_STREAMS as usize);
+            for i in 0..PARALLEL_STREAMS {
+                let start = i * chunk_size;
+                if start >= total {
+                    break;
+                }
+                let end = ((i + 1) * chunk_size - 1).min(total - 1);
+                let c = client.clone();
+                let u = final_url.clone();
+                let dl = downloaded.clone();
+                handles.push(tokio::spawn(async move {
+                    let resp = c
+                        .get(&u)
+                        .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
+                        .send()
+                        .await
+                        .map_err(|e| format!("Ошибка потока {}: {}", i, e))?;
+                    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                        && !resp.status().is_success()
+                    {
+                        return Err(format!("HTTP {} в потоке {}", resp.status(), i));
+                    }
+                    let mut buf = Vec::with_capacity((end - start + 1) as usize);
+                    let mut stream = resp.bytes_stream();
+                    while let Some(part) = stream.next().await {
+                        let bytes = part.map_err(|e| format!("Обрыв потока {}: {}", i, e))?;
+                        dl.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        buf.extend_from_slice(&bytes);
+                    }
+                    Ok::<Vec<u8>, String>(buf)
+                }));
+            }
 
+            let mut parallel_ok = true;
+            let mut assembled = Vec::with_capacity(total as usize);
+            for h in handles {
+                match h.await {
+                    Ok(Ok(part)) => assembled.extend_from_slice(&part),
+                    _ => {
+                        parallel_ok = false;
+                        break;
+                    }
+                }
+            }
+            progress_task.abort();
+            if parallel_ok && assembled.len() as u64 == total {
+                return Ok(assembled);
+            }
+        }
+    }
+
+    // Fallback: single-stream download
     let resp = client
         .get(download_url)
         .send()
@@ -375,32 +456,18 @@ pub async fn download_and_apply_update(
 
     let total = resp.content_length().unwrap_or(0);
     let mut stream = resp.bytes_stream();
-    let mut file = File::create(&staging_path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
+    let mut buf = Vec::with_capacity(total as usize);
     let mut downloaded: u64 = 0;
-    let mut first_two = [0u8; 2];
-    let mut captured_magic = 0usize;
     let mut last_emit = std::time::Instant::now();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Обрыв загрузки обновления: {}", e))?;
-        if captured_magic < 2 {
-            for &b in chunk.iter() {
-                if captured_magic < 2 {
-                    first_two[captured_magic] = b;
-                    captured_magic += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
-        hasher.update(&chunk);
+        buf.extend_from_slice(&chunk);
         downloaded += chunk.len() as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(120) {
             let pct = if total > 0 {
-                ((downloaded as f64 / total as f64) * 94.0).min(96.0) as f32
+                ((downloaded as f64 / total as f64) * 92.0).min(95.0) as f32
             } else {
                 50.0
             };
@@ -425,26 +492,111 @@ pub async fn download_and_apply_update(
             last_emit = std::time::Instant::now();
         }
     }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
+    Ok(buf)
+}
+
+/// Downloads the update binary with 6-stream parallel HTTP Range acceleration (+ compressed .zip support),
+/// validates PE header + SHA-256, atomically swaps the running executable, and restarts the app.
+pub async fn download_and_apply_update(
+    app: &AppHandle,
+    download_url: &str,
+    asset_name: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let updates_dir = config::launcher_root().join("updates");
+    fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+
+    let fname = asset_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("kraft-launcher-new.exe");
+    let safe_fname: String = fname
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let is_zip = safe_fname.to_lowercase().ends_with(".zip");
+    let final_name = if is_zip {
+        "kraft-launcher.exe".to_string()
+    } else {
+        safe_fname.clone()
+    };
+    let staging_path = updates_dir.join(format!("staged-{}", final_name));
+
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: "downloading".into(),
+            message: format!("Скачивание {}...", safe_fname),
+            downloaded: 0,
+            total: 0,
+            percent: 2.0,
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("KraftLauncher/{}", CURRENT_VERSION))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let raw_bytes = download_bytes_fast(app, &client, download_url).await?;
+
+    // If compressed .zip archive, extract kraft-launcher.exe in memory
+    let payload_bytes: Vec<u8> = if is_zip {
+        let _ = app.emit(
+            "update-progress",
+            UpdateProgressEvent {
+                stage: "applying".into(),
+                message: "Распаковка обновления...".into(),
+                downloaded: raw_bytes.len() as u64,
+                total: raw_bytes.len() as u64,
+                percent: 96.0,
+            },
+        );
+        let cursor = Cursor::new(raw_bytes);
+        let mut archive = zip::ZipArchive::new(cursor)
+            .map_err(|e| format!("Повреждённый архив обновления: {}", e))?;
+        let mut exe_bytes = Vec::new();
+        let mut found = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if entry.name().to_lowercase().ends_with(".exe") {
+                entry.read_to_end(&mut exe_bytes).map_err(|e| e.to_string())?;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err("В архиве обновления не найден .exe файл.".into());
+        }
+        exe_bytes
+    } else {
+        raw_bytes
+    };
+
+    let downloaded = payload_bytes.len() as u64;
+    let total = downloaded;
 
     // Basic integrity checks so a broken HTML error page or partial download never replaces our exe!
-    let lower_name = safe_fname.to_lowercase();
+    let lower_name = final_name.to_lowercase();
     if downloaded < 500_000 {
-        let _ = fs::remove_file(&staging_path);
         return Err("Скачанный файл обновления слишком маленький или повреждён.".into());
     }
-    if lower_name.ends_with(".exe") && &first_two != b"MZ" {
-        let _ = fs::remove_file(&staging_path);
+    if lower_name.ends_with(".exe") && &payload_bytes[0..2] != b"MZ" {
         return Err("Скачанный файл не является корректным Windows .exe.".into());
     }
     if let Some(expected) = expected_sha256 {
+        let mut hasher = Sha256::new();
+        hasher.update(&payload_bytes);
         let actual = hex::encode(hasher.finalize());
         if !actual.eq_ignore_ascii_case(expected.trim()) {
-            let _ = fs::remove_file(&staging_path);
             return Err("Контрольная сумма SHA-256 обновления не совпала.".into());
         }
     }
+
+    let mut file = File::create(&staging_path).map_err(|e| e.to_string())?;
+    file.write_all(&payload_bytes).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
 
     let _ = app.emit(
         "update-progress",

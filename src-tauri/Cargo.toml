@@ -31,3 +31,8 @@ uuid = { version = "1", features = ["v4"] }
 dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "s"
