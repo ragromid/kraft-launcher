@@ -1,0 +1,88 @@
+name: Build & Publish Kraft Launcher Update
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compute release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+            $ver = $tag -replace '^v', ''
+          } else {
+            $ver = "0.2.$env:GITHUB_RUN_NUMBER"
+            $tag = "v$ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Kraft Launcher $tag ($ver)"
+
+      - name: Stamp version into Cargo.toml and tauri.conf.json
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $cargoPath = "src-tauri/Cargo.toml"
+          $cargo = Get-Content $cargoPath -Raw
+          $cargo = $cargo -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$v`""
+          Set-Content $cargoPath $cargo -NoNewline
+
+          $confPath = "src-tauri/tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          $conf.version = $v
+          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath
+
+          # Also bake this GitHub repository as the default update source into the binary!
+          $updaterPath = "src-tauri/src/updater.rs"
+          $updater = Get-Content $updaterPath -Raw
+          $updater = $updater -replace 'pub const DEFAULT_UPDATE_SOURCE: &str = "[^"]*";', "pub const DEFAULT_UPDATE_SOURCE: &str = `"$env:GITHUB_REPOSITORY`";"
+          Set-Content $updaterPath $updater -NoNewline
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Kraft Launcher (Windows)
+        run: npx tauri build --bundles msi
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/release/kraft-launcher.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  kraft-launcher.exe" | Out-File -Encoding ascii "kraft-launcher.exe.sha256"
+          Write-Host "SHA256: $hash"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Kraft Launcher ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            src-tauri/target/release/kraft-launcher.exe
+            kraft-launcher.exe.sha256
+            src-tauri/target/release/bundle/msi/*.msi

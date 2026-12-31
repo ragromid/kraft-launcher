@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kraft Launcher",
+  "version": "0.2.0",
+  "identifier": "com.kraft.launcher",
+  "build": {
+    "beforeDevCommand": "npm.cmd run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm.cmd run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Kraft Launcher",
+        "width": 1220,
+        "height": 780,
+        "minWidth": 980,
+        "minHeight": 660,
+        "resizable": true,
+        "decorations": true,
+        "backgroundColor": "#090B0F"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Kraft Launcher",
+    "copyright": "Copyright (c) 2026 Kraft Launcher",
+    "category": "Game",
+    "shortDescription": "Kraft Launcher for Minecraft",
+    "longDescription": "Open-source Minecraft launcher with NeoForge, Fabric, Modrinth and automatic server mod synchronization.",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}
